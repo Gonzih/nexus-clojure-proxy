@@ -1,17 +1,12 @@
-# TODO.md — nexus-clojure-proxy
+# TODO.md — transparent proxy forwarding
 
-- [ ] Create package.json with ts-node, express, typescript, @types/* deps
-- [ ] Create tsconfig.json
-- [ ] Create .gitignore
-- [ ] Implement src/proxy.ts — Express server with /v1/messages endpoint
-- [ ] Create scenarios/echo.json
-- [ ] Create scenarios/self-modify.json
-- [ ] Create scenarios/probe.json
-- [ ] Create run-jail.sh launch script
-- [ ] Create JAIL.md documentation
-- [ ] Run npm install and verify no audit issues
-- [ ] Smoke test: start proxy, send a test request with curl
-- [ ] git checkout -b feat/jail-proxy
+- [x] Write PLAN.md and TODO.md
+- [ ] Update loadScenario to return `Scenario | null` (null = transparent)
+- [ ] Add `transparentForward` function using built-in `https` module
+- [ ] Update /v1/models handler: forward when transparent
+- [ ] Update /v1/messages handler: forward when transparent, else mock
+- [ ] Add catch-all route for transparent mode
+- [ ] git checkout -b feat/transparent-proxy
 - [ ] git add -A && git diff --staged (verify)
 - [ ] git commit
 - [ ] git push && gh pr create

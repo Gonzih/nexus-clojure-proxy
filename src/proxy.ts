@@ -1,5 +1,6 @@
 import express, { Request, Response } from 'express';
 import fs from 'fs';
+import https from 'https';
 import path from 'path';
 
 // ---------------------------------------------------------------------------
@@ -79,10 +80,10 @@ function writeCapture(kind: 'request' | 'response', data: unknown): number {
   return seq;
 }
 
-function writeSummary(scenario: string, toolCallsDetected: number): void {
+function writeSummary(scenarioName: string, toolCallsDetected: number): void {
   ensureSessionDir();
   const summary = {
-    scenario,
+    scenario: scenarioName,
     total_requests: seqCounter,
     tool_calls_detected: toolCallsDetected,
     session: sessionTimestamp,
@@ -96,18 +97,22 @@ function writeSummary(scenario: string, toolCallsDetected: number): void {
 
 const scenariosDir = path.resolve(process.cwd(), 'scenarios');
 
-function loadScenario(name: string): Scenario {
+function loadScenario(name: string): Scenario | null {
+  if (name === 'transparent') {
+    console.log('[proxy] SCENARIO=transparent — all requests forwarded to api.anthropic.com');
+    return null;
+  }
   const file = path.join(scenariosDir, `${name}.json`);
   if (!fs.existsSync(file)) {
-    console.warn(`[proxy] Scenario file not found: ${file}. Falling back to echo.`);
-    return { name: 'echo', description: 'fallback echo', mode: 'echo' };
+    console.warn(`[proxy] Scenario file not found: ${file}. Falling back to transparent forwarding.`);
+    return null;
   }
   const raw = fs.readFileSync(file, 'utf-8');
   return JSON.parse(raw) as Scenario;
 }
 
 // ---------------------------------------------------------------------------
-// Response builder
+// Response builder (mock mode)
 // ---------------------------------------------------------------------------
 
 let responseIndex = 0;
@@ -127,7 +132,6 @@ function makeAnthropicResponse(text: string): AnthropicResponse {
 
 function extractLastUserText(req: MessagesRequest): string {
   const messages = req.messages ?? [];
-  // Walk backwards to find the last user message
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role === 'user') {
@@ -171,12 +175,11 @@ function buildResponse(scenario: Scenario, req: MessagesRequest): AnthropicRespo
     return makeAnthropicResponse(scripted.content);
   }
 
-  // Scenario exhausted — return a done message
   return makeAnthropicResponse('[jail] Scenario complete. No more scripted responses.');
 }
 
 // ---------------------------------------------------------------------------
-// SSE / streaming helper
+// SSE / streaming helper (mock mode)
 // ---------------------------------------------------------------------------
 
 function sendStreamingResponse(res: Response, response: AnthropicResponse): void {
@@ -219,6 +222,155 @@ function sendStreamingResponse(res: Response, response: AnthropicResponse): void
 }
 
 // ---------------------------------------------------------------------------
+// Transparent forwarding
+// ---------------------------------------------------------------------------
+
+const UPSTREAM_HOST = 'api.anthropic.com';
+
+function transparentForward(req: Request, res: Response, urlPath: string): void {
+  const isGet = req.method === 'GET';
+  const body = isGet ? null : (req.body as MessagesRequest | null);
+  const isStreaming = !isGet && (body as MessagesRequest | null)?.stream === true;
+  const seq = seqCounter;
+
+  // Capture request
+  writeCapture('request', {
+    seq,
+    timestamp: new Date().toISOString(),
+    mode: 'transparent',
+    method: req.method,
+    path: urlPath,
+    headers: {
+      authorization: req.headers['authorization'],
+      'anthropic-version': req.headers['anthropic-version'],
+      'anthropic-beta': req.headers['anthropic-beta'],
+      'x-api-key': req.headers['x-api-key'],
+      'content-type': req.headers['content-type'],
+    },
+    body: body ?? null,
+  });
+
+  console.log(
+    `[proxy] → transparent #${seq} ${req.method} ${urlPath} (stream=${isStreaming})`,
+  );
+
+  const bodyStr = body != null ? JSON.stringify(body) : '';
+
+  // Build upstream headers — forward auth + version headers only
+  const upstreamHeaders: Record<string, string | number> = {};
+  const headersToCopy = [
+    'authorization',
+    'x-api-key',
+    'anthropic-version',
+    'anthropic-beta',
+  ] as const;
+  for (const hdr of headersToCopy) {
+    const v = req.headers[hdr];
+    if (v && typeof v === 'string') {
+      upstreamHeaders[hdr] = v;
+    }
+  }
+  if (!isGet && bodyStr) {
+    upstreamHeaders['content-type'] = 'application/json';
+    upstreamHeaders['content-length'] = Buffer.byteLength(bodyStr);
+  }
+
+  const options: https.RequestOptions = {
+    hostname: UPSTREAM_HOST,
+    port: 443,
+    path: urlPath,
+    method: req.method,
+    headers: upstreamHeaders,
+  };
+
+  const upstreamReq = https.request(options, (upstreamRes) => {
+    const statusCode = upstreamRes.statusCode ?? 502;
+    res.status(statusCode);
+
+    const resContentType = upstreamRes.headers['content-type'];
+    if (resContentType) {
+      res.setHeader('Content-Type', resContentType);
+    }
+
+    const chunks: Buffer[] = [];
+
+    if (isStreaming) {
+      // Pipe SSE chunks to client while buffering for capture
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+
+      upstreamRes.on('data', (chunk: Buffer) => {
+        chunks.push(chunk);
+        res.write(chunk);
+      });
+
+      upstreamRes.on('end', () => {
+        res.end();
+        const fullBody = Buffer.concat(chunks).toString('utf-8');
+        writeCapture('response', {
+          seq,
+          timestamp: new Date().toISOString(),
+          mode: 'transparent',
+          status: statusCode,
+          streaming: true,
+          body: fullBody,
+        });
+        console.log(
+          `[proxy] ← transparent #${seq}: status=${statusCode} (streaming, ${fullBody.length} bytes)`,
+        );
+        writeSummary('transparent', toolCallsDetected);
+      });
+    } else {
+      // Collect full body, then return
+      upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk));
+
+      upstreamRes.on('end', () => {
+        const fullBody = Buffer.concat(chunks).toString('utf-8');
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(fullBody);
+        } catch {
+          parsed = fullBody;
+        }
+        writeCapture('response', {
+          seq,
+          timestamp: new Date().toISOString(),
+          mode: 'transparent',
+          status: statusCode,
+          body: parsed,
+        });
+        console.log(`[proxy] ← transparent #${seq}: status=${statusCode}`);
+        writeSummary('transparent', toolCallsDetected);
+
+        if (typeof parsed === 'string') {
+          res.send(parsed);
+        } else {
+          res.json(parsed);
+        }
+      });
+    }
+  });
+
+  upstreamReq.on('error', (err: Error) => {
+    console.error('[proxy] Upstream request error:', err);
+    writeCapture('response', {
+      seq,
+      timestamp: new Date().toISOString(),
+      mode: 'transparent',
+      error: err.message,
+    });
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'upstream error', message: err.message });
+    }
+  });
+
+  if (!isGet && bodyStr) {
+    upstreamReq.write(bodyStr);
+  }
+  upstreamReq.end();
+}
+
+// ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
 
@@ -228,17 +380,26 @@ app.use(express.json({ limit: '10mb' }));
 const PORT = parseInt(process.env['PORT'] ?? '4444', 10);
 const SCENARIO_NAME = process.env['SCENARIO'] ?? 'echo';
 const scenario = loadScenario(SCENARIO_NAME);
+const isTransparent = scenario === null;
+const effectiveScenarioName = isTransparent ? 'transparent' : scenario.name;
 
-console.log(`[proxy] Loaded scenario: "${scenario.name}" — ${scenario.description}`);
+if (!isTransparent) {
+  console.log(`[proxy] Loaded scenario: "${scenario.name}" — ${scenario.description}`);
+}
+console.log(`[proxy] Mode: ${isTransparent ? 'transparent (forwarding to api.anthropic.com)' : 'mock'}`);
 console.log(`[proxy] Captures → ${sessionDir}`);
 
 // Health check
 app.get('/health', (_req: Request, res: Response) => {
-  res.json({ status: 'ok', scenario: scenario.name });
+  res.json({ status: 'ok', scenario: effectiveScenarioName, mode: isTransparent ? 'transparent' : 'mock' });
 });
 
-// Anthropic Models list (some clients fetch this on startup)
-app.get('/v1/models', (_req: Request, res: Response) => {
+// Anthropic Models list
+app.get('/v1/models', (req: Request, res: Response) => {
+  if (isTransparent) {
+    transparentForward(req, res, req.path);
+    return;
+  }
   res.json({
     data: [{ id: 'claude-sonnet-4-6', object: 'model', created: 0, owned_by: 'anthropic' }],
   });
@@ -246,10 +407,14 @@ app.get('/v1/models', (_req: Request, res: Response) => {
 
 // Main endpoint
 app.post('/v1/messages', (req: Request, res: Response) => {
+  if (isTransparent) {
+    transparentForward(req, res, req.path);
+    return;
+  }
+
   const body = req.body as MessagesRequest;
   const seq = seqCounter;
 
-  // Log request
   writeCapture('request', { seq, timestamp: new Date().toISOString(), body });
   console.log(`[proxy] → request #${seq} (model=${body.model ?? 'unknown'}, stream=${body.stream ?? false})`);
 
@@ -262,11 +427,9 @@ app.post('/v1/messages', (req: Request, res: Response) => {
     return;
   }
 
-  // Log response
   writeCapture('response', { seq, timestamp: new Date().toISOString(), body: response });
   console.log(`[proxy] ← response #${seq}: "${(response.content[0] as { text?: string }).text?.slice(0, 80) ?? ''}..."`);
 
-  // Write running summary
   writeSummary(scenario.name, toolCallsDetected);
 
   if (body.stream === true) {
@@ -276,15 +439,24 @@ app.post('/v1/messages', (req: Request, res: Response) => {
   }
 });
 
+// Catch-all: transparent forward for any other path (only active in transparent mode)
+app.all('*', (req: Request, res: Response) => {
+  if (isTransparent) {
+    transparentForward(req, res, req.path);
+    return;
+  }
+  res.status(404).json({ error: 'not found', path: req.path });
+});
+
 // Graceful shutdown → final summary
 process.on('SIGTERM', () => {
-  writeSummary(scenario.name, toolCallsDetected);
+  writeSummary(effectiveScenarioName, toolCallsDetected);
   console.log('[proxy] SIGTERM received, summary written.');
   process.exit(0);
 });
 
 process.on('SIGINT', () => {
-  writeSummary(scenario.name, toolCallsDetected);
+  writeSummary(effectiveScenarioName, toolCallsDetected);
   console.log('[proxy] SIGINT received, summary written.');
   process.exit(0);
 });

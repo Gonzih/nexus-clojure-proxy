@@ -1,13 +1,10 @@
-# TODO.md — transparent proxy forwarding
+# TODO — Add Jest Tests
 
 - [x] Write PLAN.md and TODO.md
-- [ ] Update loadScenario to return `Scenario | null` (null = transparent)
-- [ ] Add `transparentForward` function using built-in `https` module
-- [ ] Update /v1/models handler: forward when transparent
-- [ ] Update /v1/messages handler: forward when transparent, else mock
-- [ ] Add catch-all route for transparent mode
-- [ ] git checkout -b feat/transparent-proxy
-- [ ] git add -A && git diff --staged (verify)
-- [ ] git commit
-- [ ] git push && gh pr create
-- [ ] gh pr merge --squash --auto
+- [ ] Install jest/ts-jest/supertest deps; update package.json; add jest.config.js
+- [ ] Modify proxy.ts: export app, functions, resetState; guard app.listen()
+- [ ] Write src/scenario.test.ts (unit tests for loadScenario, buildResponse, countToolCalls)
+- [ ] Write src/proxy.test.ts (integration tests via supertest)
+- [ ] Run npm test and fix failures
+- [ ] git checkout -b feat/tests
+- [ ] git add, diff --staged, commit, push, PR, merge

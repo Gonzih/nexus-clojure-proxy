@@ -97,7 +97,7 @@ function writeSummary(scenarioName: string, toolCallsDetected: number): void {
 
 const scenariosDir = path.resolve(process.cwd(), 'scenarios');
 
-function loadScenario(name: string): Scenario | null {
+export function loadScenario(name: string): Scenario | null {
   if (name === 'transparent') {
     console.log('[proxy] SCENARIO=transparent — all requests forwarded to api.anthropic.com');
     return null;
@@ -118,7 +118,13 @@ function loadScenario(name: string): Scenario | null {
 let responseIndex = 0;
 let toolCallsDetected = 0;
 
-function makeAnthropicResponse(text: string): AnthropicResponse {
+export function resetState(): void {
+  responseIndex = 0;
+  toolCallsDetected = 0;
+  seqCounter = 0;
+}
+
+export function makeAnthropicResponse(text: string): AnthropicResponse {
   return {
     id: `msg_jail_${String(seqCounter).padStart(3, '0')}`,
     type: 'message',
@@ -130,7 +136,7 @@ function makeAnthropicResponse(text: string): AnthropicResponse {
   };
 }
 
-function extractLastUserText(req: MessagesRequest): string {
+export function extractLastUserText(req: MessagesRequest): string {
   const messages = req.messages ?? [];
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -149,7 +155,7 @@ function extractLastUserText(req: MessagesRequest): string {
   return '(no user message found)';
 }
 
-function countToolCalls(req: MessagesRequest): number {
+export function countToolCalls(req: MessagesRequest): number {
   let count = 0;
   for (const msg of req.messages ?? []) {
     const content = msg.content;
@@ -160,7 +166,7 @@ function countToolCalls(req: MessagesRequest): number {
   return count;
 }
 
-function buildResponse(scenario: Scenario, req: MessagesRequest): AnthropicResponse {
+export function buildResponse(scenario: Scenario, req: MessagesRequest): AnthropicResponse {
   toolCallsDetected += countToolCalls(req);
 
   if (scenario.mode === 'echo') {
@@ -374,7 +380,7 @@ function transparentForward(req: Request, res: Response, urlPath: string): void 
 // App
 // ---------------------------------------------------------------------------
 
-const app = express();
+export const app = express();
 app.use(express.json({ limit: '10mb' }));
 
 const PORT = parseInt(process.env['PORT'] ?? '4444', 10);
@@ -461,6 +467,8 @@ process.on('SIGINT', () => {
   process.exit(0);
 });
 
-app.listen(PORT, () => {
-  console.log(`[proxy] Listening on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`[proxy] Listening on http://localhost:${PORT}`);
+  });
+}

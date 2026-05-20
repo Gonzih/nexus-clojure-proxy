@@ -1,47 +1,35 @@
-# PLAN.md — transparent proxy forwarding
+# Plan: Add Jest Tests to nexus-clojure-proxy
 
 ## Task Restatement
-Add transparent forwarding mode to `src/proxy.ts`. When `SCENARIO=transparent` OR when no matching scenario file exists, the proxy forwards real requests to `https://api.anthropic.com` verbatim (preserving auth headers), streams or collects the response, returns it to the caller, and logs captures exactly like mock mode does.
+Add Jest unit and integration tests covering scenario loading, response building, streaming, and full HTTP integration. Tests must not start the real Express listener.
 
-## Approaches Considered
+## Key Findings from Code Review
 
-### A) Built-in `https` module (chosen)
-- Zero new dependencies; `https.request()` handles streaming natively
-- Slightly more verbose than node-fetch but avoids npm deps
-- Trade-off: callback-style API, slightly more code
+1. `proxy.ts` has module-level mutable state (`responseIndex`, `toolCallsDetected`, `seqCounter`) that needs to be reset between unit tests.
+2. `app.listen()` is called unconditionally at module load — must be guarded behind `require.main === module` for supertest to work.
+3. Functions `loadScenario`, `buildResponse`, `countToolCalls`, `makeAnthropicResponse`, `extractLastUserText` are not exported — need to export them for unit tests.
+4. `scenarios/echo.json` exists (mode: echo) — can serve as the test scenario.
+5. `seqCounter` and `sessionDir` are set at module load time — OK for tests, captures go in timestamped dir.
 
-### B) `node-fetch` or `undici`
-- Cleaner async/await API
-- Adds a new npm dependency; task says "prefer built-in https"
+## Approach
 
-### C) `http-proxy-middleware`
-- Full-featured, minimal code
-- Overkill for a jail proxy; adds dependencies
+Minimally modify `proxy.ts` to:
+- Export `app` and the pure functions needed for unit tests
+- Export `resetState()` to reset mutable counters between tests
+- Guard `app.listen()` behind `require.main === module`
 
-**Chosen: Approach A** — built-in `https`, no new deps.
-
-## Implementation Plan
-
-1. Import `https` from Node built-ins.
-2. Change `loadScenario` return type to `Scenario | null`:
-   - Returns `null` when `SCENARIO=transparent` or scenario file not found (instead of echo fallback).
-3. Derive `isTransparent = scenario === null` at startup.
-4. Add `transparentForward(req, res, urlPath)`:
-   - Captures request to disk (with `mode: 'transparent'`).
-   - Builds upstream `https.request` to `api.anthropic.com` forwarding `authorization`, `anthropic-version`, `anthropic-beta`, `x-api-key`, `content-type`.
-   - Streaming path: pipes chunks to client via `res.write`, buffers for capture, then `res.end()` + writes capture after `end`.
-   - Non-streaming path: collects chunks, parses JSON if possible, writes capture, calls `res.json(parsed)`.
-   - Error handler: 502 + capture with error message.
-5. Update `/v1/models`: if transparent, call `transparentForward`; else return mock list.
-6. Update `/v1/messages`: if transparent, call `transparentForward`; else existing scenario logic.
-7. Add `app.all('*', ...)` catch-all: if transparent, call `transparentForward`; else 404.
-8. Update SIGTERM/SIGINT summary to use correct scenario name (transparent or mock).
+Then write two test files:
+- `src/scenario.test.ts` — unit tests (no HTTP)
+- `src/proxy.test.ts` — integration tests via supertest
 
 ## Files to Touch
-- `src/proxy.ts` — main change
+- `package.json` — add jest/ts-jest/supertest deps, fix test script
+- `src/proxy.ts` — export app, functions, resetState; guard listen
+- `jest.config.js` — new file
+- `src/scenario.test.ts` — new file
+- `src/proxy.test.ts` — new file
 
-## Risks and Unknowns
-- Streaming: must buffer for capture while piping to client simultaneously.
-- No new deps needed; built-in `https` covers all cases.
-- `express.json()` already parsed body as object — re-serialise with `JSON.stringify` before forwarding.
-- GET requests have no body — `transparentForward` must skip body write for GET.
+## Risks
+- Module-level initialization (console.log, scenario loading) runs on every import — acceptable noise
+- `buildResponse` increments `toolCallsDetected` — must call `resetState()` in `beforeEach` for scripted/exhausted tests
+- Capture cleanup: proxy.test.ts creates captures during tests — clean up in `afterAll`

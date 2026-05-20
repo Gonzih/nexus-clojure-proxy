@@ -1,40 +1,47 @@
-# PLAN.md — nexus-clojure-proxy (testing jail)
+# PLAN.md — transparent proxy forwarding
 
 ## Task Restatement
-Build a TypeScript/Node proxy server that intercepts Anthropic API calls made by the nexus-clojure harness. The proxy reads scripted scenario responses and returns them in sequence, while logging every request/response to a captures directory. This lets us test harness behavior without real API tokens.
+Add transparent forwarding mode to `src/proxy.ts`. When `SCENARIO=transparent` OR when no matching scenario file exists, the proxy forwards real requests to `https://api.anthropic.com` verbatim (preserving auth headers), streams or collects the response, returns it to the caller, and logs captures exactly like mock mode does.
 
 ## Approaches Considered
 
-### A) Express + ts-node (chosen)
-- Express for HTTP server, ts-node for TypeScript execution without pre-compile
-- Simple, fast to set up, no build step needed for `run-jail.sh`
-- Trade-off: ts-node is slower to start than compiled JS
+### A) Built-in `https` module (chosen)
+- Zero new dependencies; `https.request()` handles streaming natively
+- Slightly more verbose than node-fetch but avoids npm deps
+- Trade-off: callback-style API, slightly more code
 
-### B) Compiled TypeScript (tsc + node)
-- Pre-compile to JS, then run with node
-- Faster startup, safer for production
-- Trade-off: requires build step in run-jail.sh, more complex
+### B) `node-fetch` or `undici`
+- Cleaner async/await API
+- Adds a new npm dependency; task says "prefer built-in https"
 
-### C) Pure JavaScript (no TypeScript)
-- Simplest possible setup
-- Trade-off: loses type safety, task explicitly calls for TypeScript
+### C) `http-proxy-middleware`
+- Full-featured, minimal code
+- Overkill for a jail proxy; adds dependencies
 
-**Chosen: Approach A** — ts-node matches the spec exactly and avoids a build step in the shell script.
+**Chosen: Approach A** — built-in `https`, no new deps.
+
+## Implementation Plan
+
+1. Import `https` from Node built-ins.
+2. Change `loadScenario` return type to `Scenario | null`:
+   - Returns `null` when `SCENARIO=transparent` or scenario file not found (instead of echo fallback).
+3. Derive `isTransparent = scenario === null` at startup.
+4. Add `transparentForward(req, res, urlPath)`:
+   - Captures request to disk (with `mode: 'transparent'`).
+   - Builds upstream `https.request` to `api.anthropic.com` forwarding `authorization`, `anthropic-version`, `anthropic-beta`, `x-api-key`, `content-type`.
+   - Streaming path: pipes chunks to client via `res.write`, buffers for capture, then `res.end()` + writes capture after `end`.
+   - Non-streaming path: collects chunks, parses JSON if possible, writes capture, calls `res.json(parsed)`.
+   - Error handler: 502 + capture with error message.
+5. Update `/v1/models`: if transparent, call `transparentForward`; else return mock list.
+6. Update `/v1/messages`: if transparent, call `transparentForward`; else existing scenario logic.
+7. Add `app.all('*', ...)` catch-all: if transparent, call `transparentForward`; else 404.
+8. Update SIGTERM/SIGINT summary to use correct scenario name (transparent or mock).
 
 ## Files to Touch
-- `package.json` — dependencies (express, typescript, ts-node, @types/*)
-- `tsconfig.json` — TypeScript config
-- `src/proxy.ts` — main proxy server
-- `scenarios/echo.json` — echo mode scenario
-- `scenarios/self-modify.json` — self-modification scenario
-- `scenarios/probe.json` — tool probe scenario
-- `run-jail.sh` — launch script
-- `JAIL.md` — documentation
-- `captures/` — directory (gitignored, created at runtime)
-- `.gitignore` — ignore captures/ and node_modules/
+- `src/proxy.ts` — main change
 
 ## Risks and Unknowns
-- nexus-clojure may use streaming (`stream: true`) — proxy needs to handle both streaming and non-streaming
-- Harness may send tool_use content blocks — proxy should pass through echo mode correctly
-- `captures/` directory must be created at runtime (not committed)
-- The `run-jail.sh` clone step requires git and clj to be installed on the host
+- Streaming: must buffer for capture while piping to client simultaneously.
+- No new deps needed; built-in `https` covers all cases.
+- `express.json()` already parsed body as object — re-serialise with `JSON.stringify` before forwarding.
+- GET requests have no body — `transparentForward` must skip body write for GET.

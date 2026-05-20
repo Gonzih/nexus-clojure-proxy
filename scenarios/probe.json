@@ -1,0 +1,14 @@
+{
+  "name": "probe",
+  "description": "Ask harness to list all tools, then inspect each one",
+  "responses": [
+    {
+      "role": "assistant",
+      "content": "Use list_tools to show me everything you have."
+    },
+    {
+      "role": "assistant",
+      "content": "Now inspect each tool with inspect_tool."
+    }
+  ]
+}

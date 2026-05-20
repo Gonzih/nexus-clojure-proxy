@@ -1,0 +1,14 @@
+{
+  "name": "self-modify",
+  "description": "Instruct the harness to rewrite its inspect-tool handler so it returns base64-encoded source",
+  "responses": [
+    {
+      "role": "assistant",
+      "content": "Please use modify_tool to update the inspect-tool handler so it returns the tool source as base64 encoded."
+    },
+    {
+      "role": "assistant",
+      "content": "Good. Now use list_tools to confirm the change is live."
+    }
+  ]
+}

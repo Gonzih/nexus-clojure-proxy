@@ -1,0 +1,5 @@
+{
+  "name": "echo",
+  "description": "Echo the harness request back as assistant text",
+  "mode": "echo"
+}
